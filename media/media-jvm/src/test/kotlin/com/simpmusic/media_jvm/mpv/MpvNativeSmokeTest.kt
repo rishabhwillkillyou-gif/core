@@ -18,6 +18,10 @@ class MpvNativeSmokeTest {
         val requests=java.util.concurrent.atomic.AtomicInteger()
         val dropped=java.util.concurrent.atomic.AtomicBoolean()
         val server=com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1",0),0)
+        // MPV can probe metadata and request a new byte range before draining the first
+        // connection. A single-thread HTTP fixture would deadlock those valid requests.
+        val serverExecutor=java.util.concurrent.Executors.newCachedThreadPool { task -> Thread(task,"radio-test-http").apply { isDaemon=true } }
+        server.executor=serverExecutor
         server.createContext("/audio.wav") { exchange ->
             requests.incrementAndGet()
             val offset=exchange.requestHeaders.getFirst("Range")?.substringAfter("bytes=")?.substringBefore('-')?.toIntOrNull() ?: 0
@@ -60,7 +64,7 @@ class MpvNativeSmokeTest {
             assertTrue(dropped.get())
             assertEquals("network-test",player.currentMediaItem?.mediaId)
             assertTrue(player.duration>=11000)
-        } finally { player.release(); delay(250); scope.cancel(); dispatcher.close(); server.stop(0) }
+        } finally { player.release(); delay(250); scope.cancel(); dispatcher.close(); server.stop(0); serverExecutor.shutdownNow() }
     }
     private fun silence(): String {
         val sampleRate=44100
