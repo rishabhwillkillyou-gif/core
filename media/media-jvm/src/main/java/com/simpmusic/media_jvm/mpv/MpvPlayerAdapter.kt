@@ -2698,13 +2698,21 @@ class MpvPlayerAdapter(
                                 lastProgressPositionMs = observedPositionMs
                                 lastProgressAtMs = nowMs
                             } else if (
-                                observedPositionMs > 1_000L &&
-                                nowMs - lastProgressAtMs >= STALL_RECOVERY_AFTER_MS &&
+                                nowMs - lastProgressAtMs >= (if (observedPositionMs <= 1_000L) 12_000L else STALL_RECOVERY_AFTER_MS) &&
                                 nowMs - lastStallRecoveryAtMs >= STALL_RECOVERY_COOLDOWN_MS &&
                                 !stallRecoveryInFlight
                             ) {
                                 val stalledVideoId = playlist.getOrNull(localCurrentMediaItemIndex)?.mediaId
                                 if (stalledVideoId != null) {
+                                    if (observedPositionMs <= 1_000L) {
+                                        if (retryVideoId != stalledVideoId) { retryVideoId = stalledVideoId; retryCount = 0 }
+                                        if (retryCount >= maxRetryCount) {
+                                            transitionToState(InternalState.ERROR)
+                                            notifyListeners { onPlayerError(PlayerError(PlayerConstants.ERROR_CODE_TIMEOUT, "INITIAL_BUFFER_TIMEOUT", "The stream did not start. Retry playback when your connection recovers.")) }
+                                            return@launch
+                                        }
+                                        retryCount++
+                                    }
                                     val livePositionMs = currentPlayer?.time ?: 0L
                                     val resumePositionMs =
                                         maxOf(
