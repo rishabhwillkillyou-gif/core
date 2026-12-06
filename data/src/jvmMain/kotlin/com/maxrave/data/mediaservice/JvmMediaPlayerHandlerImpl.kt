@@ -149,6 +149,8 @@ class JvmMediaPlayerHandlerImpl(
     private var radioSession = 0L
     private var radioRetryAfter = 0L
     private var radioHistoryLoaded = false
+    private var radioRetryJob: Job? = null
+    private var automaticRadioRetries = 0
 
     private val backgroundScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -1859,6 +1861,7 @@ class JvmMediaPlayerHandlerImpl(
                     _queueData.update { it.copy(data = it.data.copy(continuation = null)) }
                 }
                 radioRetryAfter = System.currentTimeMillis() + if (ranked.size < 3) 30_000 else 0
+                if (ranked.size >= 3) automaticRadioRetries = 0
             } catch (cancelled: CancellationException) { throw cancelled
             } catch (error: Exception) {
                 _radioStatus.value = "Radio is temporarily unavailable. Playback and your queue are preserved."
@@ -1866,6 +1869,20 @@ class JvmMediaPlayerHandlerImpl(
                 Logger.e(TAG, "Radio replenishment: "+error.message)
             } finally {
                 radioMutex.unlock()
+                // Recovery after an outage needs no track transition, but retries must stop if
+                // the provider has exhausted its unique pool. At most two delayed retries.
+                if (radioRetryAfter > System.currentTimeMillis() && automaticRadioRetries < 2 && session == radioSession) {
+                    automaticRadioRetries++
+                    radioRetryJob?.cancel()
+                    radioRetryJob = coroutineScope.launch {
+                        delay(30_000)
+                        if (session == radioSession && queueData.value.data.playlistType == PlaylistType.RADIO &&
+                            queueData.value.data.listTracks.size - player.currentMediaItemIndex < 4) {
+                            radioRetryAfter = 0
+                            queueData.value.data.listTracks.lastOrNull()?.let { getRelated(it.videoId) }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1922,6 +1939,7 @@ class JvmMediaPlayerHandlerImpl(
             ))
             player.albumTrackIds = emptySet()
             radioRetryAfter = 0
+            automaticRadioRetries = 0
             mayBeSaveRecentSong()
             true
         } catch (cancelled: CancellationException) { throw cancelled
@@ -1934,6 +1952,8 @@ class JvmMediaPlayerHandlerImpl(
 
     override fun setQueueData(queueData: QueueData.Data) {
         radioSession++
+        radioRetryJob?.cancel()
+        automaticRadioRetries = 0
         manualRadioIds.clear()
         radioRetryAfter = 0
         _queueData.update {

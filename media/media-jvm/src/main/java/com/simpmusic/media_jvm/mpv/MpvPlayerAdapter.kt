@@ -3004,30 +3004,12 @@ class MpvPlayerAdapter(
             val videoUrl = format.videoUrl
 
             if (shouldFindVideo && !videoUrl.isNullOrEmpty()) {
-                val is403Video = streamRepository.is403Url(videoUrl).firstOrNull() != false
-                if (!is403Video) {
-                    // Return video URL with audio as a second EDL stream for merging
-                    val audioSlave =
-                        if (!audioUrl.isNullOrEmpty()) {
-                            val is403Audio = streamRepository.is403Url(audioUrl).firstOrNull() != false
-                            if (!is403Audio) audioUrl else null
-                        } else {
-                            null
-                        }
-
-                    Logger.w("Stream", "Video from format (with audio stream: ${audioSlave != null})")
-                    return PlayableSource(
-                        isVideo = true,
-                        url = videoUrl,
-                        audioSlaveUrl = audioSlave,
-                    )
-                }
+                // MPV's real request is authoritative. A preliminary request adds latency and
+                // can reject working signed URLs on transient network failures. Native playback
+                // errors already invalidate stale URLs and retry with a bounded budget.
+                return PlayableSource(isVideo = true, url = videoUrl, audioSlaveUrl = audioUrl?.takeIf { it.isNotBlank() })
             } else if (!shouldFindVideo && !audioUrl.isNullOrEmpty()) {
-                val is403Url = streamRepository.is403Url(audioUrl).firstOrNull() != false
-                if (!is403Url) {
-                    Logger.w("Stream", "Audio from format")
-                    return PlayableSource(isVideo = false, url = audioUrl)
-                }
+                return PlayableSource(isVideo = false, url = audioUrl)
             }
         }
 

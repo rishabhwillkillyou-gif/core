@@ -68,7 +68,7 @@ internal class HomeRepositoryImpl(
     ): Flow<Resource<Pair<String?, List<HomeItem>>>> =
         flow {
             val cacheKey = "rishify_home_v2_" + (params.orEmpty() + "|" + dataStoreManager.location.first() + "|" +
-                dataStoreManager.language.first() + "|" + dataStoreManager.getString("AccountName").first().orEmpty()).hashCode()
+                dataStoreManager.language.first() + "|" + dataStoreManager.cookie.first()).hashCode()
             val cached = dataStoreManager.getString(cacheKey).first()?.let {
                 runCatching { moodJson.decodeFromString<List<HomeItem>>(it) }.getOrNull()
             }
