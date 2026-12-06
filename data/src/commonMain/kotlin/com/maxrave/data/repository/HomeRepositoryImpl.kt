@@ -72,7 +72,7 @@ internal class HomeRepositoryImpl(
             val cached = dataStoreManager.getString(cacheKey).first()?.let {
                 runCatching { moodJson.decodeFromString<List<HomeItem>>(it) }.getOrNull()
             }
-            if (!cached.isNullOrEmpty()) emit(Resource.Success(null to cached))
+            if (!cached.isNullOrEmpty()) emit(Resource.Success<Pair<String?, List<HomeItem>>>(null to cached))
             runCatching {
                 val limit = dataStoreManager.homeLimit.first()
                 youTube

@@ -31,6 +31,11 @@ class RadioDuplicateGuardTest {
         val guard = RadioDuplicateGuard().apply { remember(track("a", artist="")) }
         assertEquals(1, guard.filter(listOf(track("b", artist="")), emptyList(), 15).size)
     }
+    @Test fun albumMetadataPreservesUnlabelledLiveVersions() {
+        val guard = RadioDuplicateGuard().apply { remember(track("studio")) }
+        val live = track("live").copy(album=com.maxrave.domain.data.model.searchResult.songs.Album("live-album", "Live at Wembley"))
+        assertEquals(listOf(live), guard.filter(listOf(live), emptyList(), 15))
+    }
     @Test fun upcomingAndWithinBatchAreBothDeduplicated() {
         val accepted = RadioDuplicateGuard().filter(listOf(track("a"), track("b", "Song (Official Audio)"), track("c", "Other")), listOf(track("queued", "Other")), 15)
         assertEquals(listOf("a"), accepted.map { it.videoId })

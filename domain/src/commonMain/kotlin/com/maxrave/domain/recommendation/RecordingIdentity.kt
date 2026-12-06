@@ -13,6 +13,9 @@ object RecordingIdentity {
         var title = normalize(track.title)
         if (artist.isNotEmpty() && title.startsWith("$artist ")) title = title.removePrefix("$artist ")
         title = title.replace(packaging, " ").replace(spaces, " ").trim()
+        // Album metadata can identify a live/acoustic version even when its track title does not.
+        val albumVersion = versionWords.findAll(normalize(track.album?.name.orEmpty())).map { it.value }.distinct().sorted().toList()
+        if (albumVersion.isNotEmpty()) title += " album-version " + albumVersion.joinToString(" ")
         return Key(track.videoId, title, artist, track.durationSeconds?.takeIf { it > 0 })
     }
 
@@ -27,6 +30,7 @@ object RecordingIdentity {
     private fun normalize(value: String) = value.lowercase()
         .replace(Regex("[^\\p{L}\\p{N}]+"), " ").replace(spaces, " ").trim()
     private val spaces = Regex("\\s+")
+    private val versionWords = Regex("\\b(live|acoustic|instrumental|remix|cover|demo|slowed|nightcore)\\b")
     private val packaging = Regex("\\b(official(?: music)?(?: video| audio)?|music video|lyrics?|lyrical|visuali[sz]er|hd|hq|4k|1080p)\\b")
 }
 

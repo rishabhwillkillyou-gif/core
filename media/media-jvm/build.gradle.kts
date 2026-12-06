@@ -24,5 +24,11 @@ kotlin {
 
         // mpv — libmpv is bound through JNA (see MpvLibrary).
         implementation(libs.jna)
+        testImplementation(libs.kotlin.test)
     }
+}
+
+tasks.test {
+    systemProperty("mpv.bundled.path", rootProject.file("mpv-natives/windows-x64").absolutePath)
+    systemProperty("java.awt.headless", "true")
 }

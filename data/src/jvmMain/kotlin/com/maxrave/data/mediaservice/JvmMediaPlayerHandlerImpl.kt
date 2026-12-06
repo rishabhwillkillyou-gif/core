@@ -414,6 +414,11 @@ class JvmMediaPlayerHandlerImpl(
     //
     init {
         player.addListener(this)
+        coroutineScope.launch {
+            dataStoreManager.getString("rishify_radio_mood_v2").first()
+                ?.takeIf { it in listOf("Similar", "Chill", "Energetic", "Focus", "Happy", "Melancholy") }
+                ?.let { _radioMood.value = it }
+        }
         progressJob = Job()
         bufferedJob = Job()
         sleepTimerJob = Job()
@@ -1838,7 +1843,8 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun getRelated(videoId: String) {
-        if (System.currentTimeMillis() < radioRetryAfter || !radioMutex.tryLock()) return
+        if (queueData.value.queueState != QueueData.StateSource.STATE_INITIALIZED ||
+            System.currentTimeMillis() < radioRetryAfter || !radioMutex.tryLock()) return
         coroutineScope.launch {
             val snapshot = queueData.value
             val session = radioSession
@@ -1885,7 +1891,10 @@ class JvmMediaPlayerHandlerImpl(
         if (mood !in listOf("Similar", "Chill", "Energetic", "Focus", "Happy", "Melancholy")) return false
         val previous = _radioMood.value
         _radioMood.value = mood
-        if (refreshRadio()) return true
+        if (refreshRadio()) {
+            runCatching { dataStoreManager.putString("rishify_radio_mood_v2", mood) }
+            return true
+        }
         _radioMood.value = previous
         return false
     }
@@ -2376,7 +2385,7 @@ class JvmMediaPlayerHandlerImpl(
         _currentSongIndex.value = index
     }
 
-    override suspend fun playNext(track: Track) {
+    override suspend fun playNext(track: Track): Unit = withContext(coroutineScope.coroutineContext.minusKey(Job)) {
         manualRadioIds.add(track.videoId)
         _queueData.update {
             it.copy(
