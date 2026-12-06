@@ -38,6 +38,13 @@ interface MediaPlayerHandler {
     // Playback control
     suspend fun onPlayerEvent(playerEvent: PlayerEvent)
 
+    val supportsRadioQueueControls: Boolean get() = false
+    suspend fun moveQueuedTrackNext(position: Int, expectedVideoId: String): Boolean = false
+    suspend fun refreshRadio(): Boolean = false
+    val radioMood: kotlinx.coroutines.flow.StateFlow<String> get() = kotlinx.coroutines.flow.MutableStateFlow("Similar")
+    val radioStatus: kotlinx.coroutines.flow.StateFlow<String> get() = kotlinx.coroutines.flow.MutableStateFlow("")
+    suspend fun changeRadioMood(mood: String): Boolean = false
+
     fun toggleRadio()
 
     fun toggleLike()

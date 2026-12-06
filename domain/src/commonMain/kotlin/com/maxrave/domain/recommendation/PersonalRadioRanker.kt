@@ -126,11 +126,7 @@ class PersonalRadioRanker(
     private fun primaryArtist(track: Track): String =
         normalize(track.artists?.firstOrNull()?.name.orEmpty())
 
-    private fun recordingKey(track: Track): String =
-        normalize(track.title)
-            .replace(COMMON_VERSION_WORDS, " ")
-            .replace(WHITESPACE, " ")
-            .trim() + "|" + primaryArtist(track)
+    private fun recordingKey(track: Track): String = RecordingIdentity.key(track).let { it.title + "|" + it.artist }
 
     private fun eraCloseness(seedYear: String?, candidateYear: String?): Double {
         val a = seedYear?.toIntOrNull() ?: return 0.0

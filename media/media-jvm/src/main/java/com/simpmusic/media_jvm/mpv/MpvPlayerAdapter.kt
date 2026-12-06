@@ -79,8 +79,10 @@ class MpvPlayerAdapter(
     private fun InternalState.isInReadyState(): Boolean = this == InternalState.READY || this == InternalState.PLAYING || this == InternalState.PAUSED
 
     init {
-        if (MpvLibrary.INSTANCE == null) {
-            Logger.e(TAG, "libmpv not available — playback will fail until mpv is installed.")
+        coroutineScope.launch(Dispatchers.IO) {
+            if (MpvLibrary.INSTANCE == null) {
+                Logger.e(TAG, "libmpv not available — playback will fail until mpv is installed.")
+            }
         }
 
         // Load crossfade settings
@@ -699,6 +701,34 @@ class MpvPlayerAdapter(
             notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
         }
     }
+
+    override suspend fun moveNextAtomically(expectedIds: List<String>, current: Int, position: Int): Boolean =
+        withContext(coroutineScope.coroutineContext.minusKey(Job)) {
+            if (internalShuffleModeEnabled || current != localCurrentMediaItemIndex ||
+                playlist.map { it.mediaId } != expectedIds || position !in playlist.indices ||
+                current !in playlist.indices || position == current) return@withContext false
+            val target = if (position < current) current else current + 1
+            val item = playlist.removeAt(position)
+            playlist.add(target, item)
+            if (position < current) localCurrentMediaItemIndex--
+            notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
+            clearPrecacheExceptCurrentInternal()
+            triggerPrecachingInternal()
+            true
+        }
+
+    override suspend fun replaceUpcomingAtomically(expectedIds: List<String>, current: Int, upcoming: List<GenericMediaItem>): Boolean =
+        withContext(coroutineScope.coroutineContext.minusKey(Job)) {
+            if (internalShuffleModeEnabled || current != localCurrentMediaItemIndex ||
+                current !in playlist.indices || playlist.map { it.mediaId } != expectedIds) return@withContext false
+            // Mutate metadata only: keep the current native handle, position and play intent.
+            playlist.subList(current + 1, playlist.size).clear()
+            playlist.addAll(upcoming)
+            notifyTimelineChanged("TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED")
+            clearPrecacheExceptCurrentInternal()
+            triggerPrecachingInternal()
+            true
+        }
 
     override fun moveMediaItem(
         fromIndex: Int,

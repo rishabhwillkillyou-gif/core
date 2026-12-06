@@ -61,6 +61,10 @@ import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
 import com.maxrave.domain.recommendation.ListeningTasteBuilder
 import com.maxrave.domain.recommendation.PersonalRadioRanker
+import com.maxrave.domain.recommendation.RadioDuplicateGuard
+import com.maxrave.domain.recommendation.RadioReplenisher
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import com.maxrave.domain.repository.AnalyticsRepository
 import com.maxrave.domain.repository.LocalPlaylistRepository
 import com.maxrave.domain.repository.SongRepository
@@ -133,6 +137,19 @@ class JvmMediaPlayerHandlerImpl(
     private val coroutineScope: CoroutineScope,
 ) : MediaPlayerHandler,
     MediaPlayerListener {
+    override val supportsRadioQueueControls = true
+    private val _radioMood = MutableStateFlow("Similar")
+    override val radioMood = _radioMood.asStateFlow()
+    private val _radioStatus = MutableStateFlow("")
+    override val radioStatus = _radioStatus.asStateFlow()
+    private val radioMutex = Mutex()
+    private val radioGuard = RadioDuplicateGuard()
+    private val radioRecentStore = RadioRecentStore()
+    private val manualRadioIds = mutableSetOf<String>()
+    private var radioSession = 0L
+    private var radioRetryAfter = 0L
+    private var radioHistoryLoaded = false
+
     private val backgroundScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     // Smoothing state for the position this handler PUBLISHES. Measured on 2026-09-12: mpv moves
@@ -1277,6 +1294,8 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun resetSongAndQueue() {
+        radioSession++
+        manualRadioIds.clear()
         player.clearMediaItems()
         _queueData.value = QueueData()
     }
@@ -1495,6 +1514,10 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun loadMore() {
+        if (queueData.value.data.playlistType == PlaylistType.RADIO) {
+            queueData.value.data.listTracks.lastOrNull()?.let { getRelated(it.videoId) }
+            return
+        }
         if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) return
         // Separate local and remote data
         // Local Add Prefix to PlaylistID to differentiate between local and remote
@@ -1765,84 +1788,145 @@ class JvmMediaPlayerHandlerImpl(
         }
     }
 
-    override fun getRelated(videoId: String) {
-        if (queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZING) return
-        coroutineScope.launch {
-            songRepository.getRelatedData(videoId).collect { response ->
-                when (response) {
-                    is Resource.Success -> {
-                        val upstream = response.data?.first.orEmpty()
-                        val seed =
-                            queueData.value.data.listTracks
-                                ?.lastOrNull { it.videoId == videoId }
-                                ?: queueData.value.data.listTracks?.lastOrNull()
+    private suspend fun ensureRadioHistory() {
+        if (radioHistoryLoaded) return
+        val recent = withContext(Dispatchers.IO) { radioRecentStore.recent() }
+        recent.forEach(radioGuard::remember)
+        // Seed from the existing database as well, without altering its schema or tracking setting.
+        val events = analyticsRepository.getPlaybackEventsByOffset(0, 200).lastOrNull().orEmpty()
+        val songs = songRepository.getSongsByListVideoId(events.map { it.videoId }.distinct()).lastOrNull().orEmpty()
+        songs.forEach { radioGuard.remember(it.toTrack()) }
+        radioHistoryLoaded = true
+    }
 
-                        val ranked =
-                            if (seed != null && upstream.isNotEmpty()) {
-                                val events =
-                                    analyticsRepository
-                                        .getPlaybackEventsByOffset(offset = 0, limit = 200)
-                                        .lastOrNull()
-                                        .orEmpty()
-                                val songIds =
-                                    (events.asSequence().map { it.videoId } + upstream.asSequence().map { it.videoId })
-                                        .distinct()
-                                        .toList()
-                                val songsById =
-                                    songRepository
-                                        .getSongsByListVideoId(songIds)
-                                        .lastOrNull()
-                                        .orEmpty()
-                                        .associateBy { it.videoId }
-                                val taste = ListeningTasteBuilder.build(events, songsById)
-                                val size = upstream.size.coerceAtLeast(1)
-                                val candidates =
-                                    upstream.mapIndexed { index, track ->
-                                        PersonalRadioRanker.Candidate(
-                                            track = track,
-                                            providerSimilarity = (1.0 - index.toDouble() / size.toDouble()).coerceAtLeast(0.35),
-                                            providerRank = index,
-                                        )
-                                    }
-                                PersonalRadioRanker()
-                                    .rank(seed = seed, candidates = candidates, taste = taste, limit = 15)
-                                    .map { it.track }
-                            } else {
-                                upstream.take(15)
-                            }
-
-                        loadMoreCatalog(ranked.toCollection(arrayListOf()))
-                        _queueData.update {
-                            it.copy(
-                                data =
-                                    it.data.copy(
-                                        // Short evolving batches: Endless Queue reseeds from the
-                                        // last recommendation instead of appending a stale page.
-                                        continuation = null,
-                                    ),
-                            )
-                        }
-                    }
-
-                    is Resource.Error -> {
-                        Logger.d("Check Related", "getRelated: ${response.message}")
-                        _queueData.update {
-                            it.copy(
-                                queueState = QueueData.StateSource.STATE_INITIALIZED,
-                                data =
-                                    it.data.copy(
-                                        continuation = null,
-                                    ),
-                            )
-                        }
-                        reorderShuffledQueue(player.getCurrentMediaTimeLine())
+    private suspend fun radioCandidates(seed: Track, excluded: List<Track>): List<Track> {
+        ensureRadioHistory()
+        val allowExplicit = dataStoreManager.explicitContentEnabled.first() != FALSE
+        val events = analyticsRepository.getPlaybackEventsByOffset(0, 200).lastOrNull().orEmpty()
+        val songs = songRepository.getSongsByListVideoId(events.map { it.videoId }.distinct()).lastOrNull().orEmpty().associateBy { it.videoId }
+        val taste = ListeningTasteBuilder.build(events, songs)
+        val mood = _radioMood.value
+        val result = withTimeoutOrNull(35_000) {
+            RadioReplenisher(radioGuard).replenish(seed, excluded) { relatedSeed ->
+                val response = withTimeoutOrNull(10_000) {
+                    if (mood == "Similar") songRepository.getRelatedData(relatedSeed.videoId).lastOrNull()
+                    else {
+                        // Provider song search expresses the requested mood, anchored to a related
+                        // artist. No invented tempo/energy labels based on unavailable audio data.
+                        val artist = relatedSeed.artists?.firstOrNull()?.name.orEmpty()
+                        val query = (artist + " " + mood.lowercase() + " music").trim()
+                        val found = getKoin().get<com.maxrave.domain.repository.SearchRepository>()
+                            .getSearchDataSong(query).lastOrNull()
+                        if (found is Resource.Success) Resource.Success(found.data.orEmpty().map { it.toTrack() } to null)
+                        else Resource.Error<Pair<List<Track>, String?>>(found?.message ?: "Mood search unavailable")
                     }
                 }
+                val tracks = response?.data?.first.orEmpty().filter { allowExplicit || !it.isExplicit }
+                val candidates = tracks.mapIndexed { index, track ->
+                    PersonalRadioRanker.Candidate(track, (1.0 - index.toDouble() / tracks.size.coerceAtLeast(1)).coerceAtLeast(0.35), index)
+                }
+                PersonalRadioRanker().rank(seed, candidates, taste, limit = 40).map { it.track }
+            }
+        }
+        val tracks = result?.tracks.orEmpty()
+        _radioStatus.value = when {
+            tracks.isEmpty() -> "No unique recommendations available. Your queue is preserved; try Refresh Radio later."
+            result?.exhausted == true -> "Added "+tracks.size+" unique songs; the provider has no more fresh matches right now."
+            else -> "Added "+tracks.size+" unique songs"
+        }
+        return tracks
+    }
+
+    override fun getRelated(videoId: String) {
+        if (System.currentTimeMillis() < radioRetryAfter || !radioMutex.tryLock()) return
+        coroutineScope.launch {
+            val snapshot = queueData.value
+            val session = radioSession
+            try {
+                val seed = snapshot.data.listTracks.lastOrNull { it.videoId == videoId }
+                    ?: snapshot.data.listTracks.lastOrNull() ?: return@launch
+                val ranked = radioCandidates(seed, snapshot.data.listTracks)
+                if (session != radioSession || snapshot.data != queueData.value.data) return@launch
+                if (ranked.isNotEmpty()) {
+                    // Manual additions bypass this method. Automatic recommendations alone are filtered.
+                    loadMoreCatalog(ArrayList(ranked))
+                    _queueData.update { it.copy(data = it.data.copy(continuation = null)) }
+                }
+                radioRetryAfter = System.currentTimeMillis() + if (ranked.size < 3) 30_000 else 0
+            } catch (cancelled: CancellationException) { throw cancelled
+            } catch (error: Exception) {
+                _radioStatus.value = "Radio is temporarily unavailable. Playback and your queue are preserved."
+                radioRetryAfter = System.currentTimeMillis() + 30_000
+                Logger.e(TAG, "Radio replenishment: "+error.message)
+            } finally {
+                radioMutex.unlock()
             }
         }
     }
 
+    override suspend fun moveQueuedTrackNext(position: Int, expectedVideoId: String): Boolean =
+        withContext(coroutineScope.coroutineContext.minusKey(Job)) {
+            val snapshot = queueData.value
+            val tracks = snapshot.data.listTracks
+            val current = player.currentMediaItemIndex
+            if (snapshot.queueState != QueueData.StateSource.STATE_INITIALIZED ||
+                tracks.getOrNull(position)?.videoId != expectedVideoId) return@withContext false
+            if (!player.moveNextAtomically(tracks.map { it.videoId }, current, position)) return@withContext false
+            val target = if (position < current) current else current + 1
+            val reordered = tracks.toMutableList().apply { add(target, removeAt(position)) }
+            manualRadioIds.add(expectedVideoId)
+            _queueData.update { it.copy(data = it.data.copy(listTracks = reordered)) }
+            _currentSongIndex.value = player.currentMediaItemIndex
+            mayBeSaveRecentSong()
+            true
+        }
+
+    override suspend fun changeRadioMood(mood: String): Boolean {
+        if (mood !in listOf("Similar", "Chill", "Energetic", "Focus", "Happy", "Melancholy")) return false
+        val previous = _radioMood.value
+        _radioMood.value = mood
+        if (refreshRadio()) return true
+        _radioMood.value = previous
+        return false
+    }
+
+    override suspend fun refreshRadio(): Boolean = withContext(coroutineScope.coroutineContext.minusKey(Job)) {
+        if (!radioMutex.tryLock()) return@withContext false
+        try {
+            val snapshot = queueData.value
+            val session = radioSession
+            val current = player.currentMediaItemIndex
+            val tracks = snapshot.data.listTracks
+            val seed = tracks.getOrNull(current) ?: return@withContext false
+            if (snapshot.queueState != QueueData.StateSource.STATE_INITIALIZED || player.shuffleModeEnabled) return@withContext false
+            val ranked = radioCandidates(seed, tracks)
+            if (ranked.isEmpty() || session != radioSession || snapshot != queueData.value) return@withContext false
+            val preserved = tracks.drop(current + 1).filter { it.videoId in manualRadioIds }
+            val upcoming = (preserved + ranked).map {
+                it.copy(thumbnails = it.thumbnails?.takeIf { thumbs -> thumbs.isNotEmpty() }).toGenericMediaItem()
+            }
+            if (!player.replaceUpcomingAtomically(tracks.map { it.videoId }, current, upcoming)) return@withContext false
+            _queueData.value = snapshot.copy(data = snapshot.data.copy(
+                listTracks = tracks.take(current + 1) + preserved + ranked,
+                playlistId = "RDAMVM"+seed.videoId, playlistType = PlaylistType.RADIO,
+                firstPlayedTrack = seed, continuation = null,
+            ))
+            player.albumTrackIds = emptySet()
+            radioRetryAfter = 0
+            mayBeSaveRecentSong()
+            true
+        } catch (cancelled: CancellationException) { throw cancelled
+        } catch (error: Exception) {
+            Logger.e(TAG, "Refresh Radio: "+error.message)
+            _radioStatus.value = "Radio refresh failed. Your existing queue is preserved."
+            false
+        } finally { radioMutex.unlock() }
+    }
+
     override fun setQueueData(queueData: QueueData.Data) {
+        radioSession++
+        manualRadioIds.clear()
+        radioRetryAfter = 0
         _queueData.update {
             it.copy(
                 data = queueData,
@@ -1928,6 +2012,7 @@ class JvmMediaPlayerHandlerImpl(
         listTrack: ArrayList<Track>,
         isAddToQueue: Boolean,
     ) {
+        if (isAddToQueue) manualRadioIds.addAll(listTrack.map { it.videoId })
         Logger.d("Queue", listTrack.map { it.title }.toString())
         _queueData.update {
             it.copy(
@@ -2292,6 +2377,7 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override suspend fun playNext(track: Track) {
+        manualRadioIds.add(track.videoId)
         _queueData.update {
             it.copy(
                 queueState = QueueData.StateSource.STATE_INITIALIZING,
@@ -2807,6 +2893,16 @@ class JvmMediaPlayerHandlerImpl(
     ) {
         resetPositionSmoothing()
         Logger.w(TAG, "Checking current state before transition ${simpleMediaState.value}")
+        mediaItem?.let { item ->
+            val track = queueData.value.data.listTracks.firstOrNull { it.videoId == item.mediaId }
+            if (track != null) {
+                coroutineScope.launch { radioGuard.remember(track) }
+                backgroundScope.launch {
+                    runCatching { radioRecentStore.record(track) }
+                        .onFailure { Logger.e(TAG, "Radio history write: ${it.message}") }
+                }
+            }
+        }
         val lastPlayed = nowPlayingState.value.songEntity
         val currentState = simpleMediaState.value
         if (currentState is SimpleMediaState.Progress && lastPlayed != null && lastPlayed.durationSeconds > 0) {

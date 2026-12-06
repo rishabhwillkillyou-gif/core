@@ -2,6 +2,7 @@ package com.maxrave.domain.data.model.home
 
 import com.maxrave.domain.data.model.searchResult.songs.Thumbnail
 
+@kotlinx.serialization.Serializable
 data class HomeItem(
     val contents: List<Content?>,
     val title: String,
@@ -18,6 +19,7 @@ data class HomeItem(
      * follows it instead of guessing from the id. `FEmusic_*` pages carry none: they are generic
      * shelf pages.
      */
+    @kotlinx.serialization.Serializable
     data class MoreEndpoint(
         val browseId: String,
         val params: String? = null,

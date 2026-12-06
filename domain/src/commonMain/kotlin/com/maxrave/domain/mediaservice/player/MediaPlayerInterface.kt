@@ -73,6 +73,9 @@ interface MediaPlayerInterface {
         }
     }
 
+    suspend fun moveNextAtomically(expectedIds: List<String>, current: Int, position: Int): Boolean = false
+    suspend fun replaceUpcomingAtomically(expectedIds: List<String>, current: Int, upcoming: List<GenericMediaItem>): Boolean = false
+
     fun moveMediaItem(
         fromIndex: Int,
         toIndex: Int,

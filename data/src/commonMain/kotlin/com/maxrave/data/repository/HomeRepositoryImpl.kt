@@ -67,6 +67,12 @@ internal class HomeRepositoryImpl(
         songString: String,
     ): Flow<Resource<Pair<String?, List<HomeItem>>>> =
         flow {
+            val cacheKey = "rishify_home_v2_" + (params.orEmpty() + "|" + dataStoreManager.location.first() + "|" +
+                dataStoreManager.language.first() + "|" + dataStoreManager.getString("AccountName").first().orEmpty()).hashCode()
+            val cached = dataStoreManager.getString(cacheKey).first()?.let {
+                runCatching { moodJson.decodeFromString<List<HomeItem>>(it) }.getOrNull()
+            }
+            if (!cached.isNullOrEmpty()) emit(Resource.Success(null to cached))
             runCatching {
                 val limit = dataStoreManager.homeLimit.first()
                 youTube
@@ -204,8 +210,9 @@ internal class HomeRepositoryImpl(
 //                        }
                         Logger.d("Repository", "List size: ${list.size}")
                         emit(Resource.Success(continueParam to list.toList()))
+                        runCatching { dataStoreManager.putString(cacheKey, moodJson.encodeToString(list.take(20))) }
                     }.onFailure { error ->
-                        emit(Resource.Error<Pair<String?, List<HomeItem>>>(error.message.toString()))
+                        if (cached.isNullOrEmpty()) emit(Resource.Error<Pair<String?, List<HomeItem>>>(error.message.toString()))
                     }
             }
         }.flowOn(Dispatchers.IO)
