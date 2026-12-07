@@ -135,6 +135,8 @@ private const val TAG = "YouTubeScraper"
 
 class YouTube {
     private val ytMusic = Ytmusic()
+    // Opt-in desktop diagnostics: response payload only, never authorization headers.
+    var radioResponseObserver: ((String) -> Unit)? = null
 
     private val tidalTokenMutex = Mutex()
     private var tidalAccessToken: String? = null
@@ -281,7 +283,9 @@ class YouTube {
         filter: SearchFilter,
     ): Result<SearchResult> =
         runCatching {
-            val response = ytMusic.search(WEB_REMIX, query, filter.value).body<SearchResponse>()
+            val httpResponse = ytMusic.search(WEB_REMIX, query, filter.value)
+            radioResponseObserver?.invoke("search query=$query status=${httpResponse.status.value} body=${httpResponse.bodyAsText()}")
+            val response = httpResponse.body<SearchResponse>()
             SearchResult(
                 items =
                     response.contents
@@ -336,7 +340,9 @@ class YouTube {
      */
     suspend fun searchContinuation(continuation: String): Result<SearchResult> =
         runCatching {
-            val response = ytMusic.search(WEB_REMIX, continuation = continuation).body<SearchResponse>()
+            val httpResponse = ytMusic.search(WEB_REMIX, continuation = continuation)
+            radioResponseObserver?.invoke("search continuation=$continuation status=${httpResponse.status.value} body=${httpResponse.bodyAsText()}")
+            val response = httpResponse.body<SearchResponse>()
             SearchResult(
                 items =
                     response.continuationContents
@@ -1651,7 +1657,7 @@ class YouTube {
         continuation: String? = null,
     ): Result<NextResult> =
         runCatching {
-            val response =
+            val httpResponse =
                 ytMusic
                     .next(
                         WEB_REMIX,
@@ -1661,7 +1667,11 @@ class YouTube {
                         endpoint.index,
                         endpoint.params,
                         continuation,
-                    ).body<NextResponse>()
+                    )
+            radioResponseObserver?.let { observer ->
+                observer("seed=${endpoint.videoId} playlist=${endpoint.playlistId} continuation=$continuation status=${httpResponse.status.value} body=${httpResponse.bodyAsText()}")
+            }
+            val response = httpResponse.body<NextResponse>()
             val playlistPanelRenderer =
                 response.continuationContents?.playlistPanelContinuation
                     ?: response.contents.singleColumnMusicWatchNextResultsRenderer

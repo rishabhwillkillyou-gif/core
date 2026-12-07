@@ -37,15 +37,26 @@ object RecordingIdentity {
 /** Session history is independent of queue trimming, mood changes and refreshes. */
 class RadioDuplicateGuard {
     private val playedIds = mutableSetOf<String>()
+    private val persistentIds = mutableSetOf<String>()
     private val recordings = mutableMapOf<Pair<String, String>, MutableList<RecordingIdentity.Key>>()
 
-    fun remember(track: Track) {
+    fun remember(track: Track) = remember(track, false)
+
+    fun remember(track: Track, persistent: Boolean) {
         val key = RecordingIdentity.key(track)
+        if (persistent) persistentIds.add(key.id)
         if (!playedIds.add(key.id)) return
         recordings.getOrPut(key.title to key.artist) { mutableListOf() }.add(key)
     }
 
     fun filter(candidates: List<Track>, queued: List<Track>, limit: Int): List<Track> {
+        return inspect(candidates, queued, limit).tracks
+    }
+
+    data class Filtering(val tracks: List<Track>, val exactIds: Int, val recordings: Int,
+        val persistentHistory: Int, val blankIds: Int, val overLimit: Int)
+
+    fun inspect(candidates: List<Track>, queued: List<Track>, limit: Int): Filtering {
         val ids = playedIds.toMutableSet()
         val keys = recordings.mapValues { it.value.toMutableList() }.toMutableMap()
         fun add(track: Track) {
@@ -55,14 +66,25 @@ class RadioDuplicateGuard {
         }
         queued.forEach(::add)
         val out = ArrayList<Track>()
+        var exact = 0; var recording = 0; var persistent = 0; var blank = 0; var overLimit = 0
         for (track in candidates) {
-            if (out.size >= limit) break
             val key = RecordingIdentity.key(track)
-            if (!track.isAvailable || key.id.isBlank() || key.id in ids ||
-                keys[key.title to key.artist].orEmpty().any { RecordingIdentity.same(it, key) }) continue
+            if (key.id.isBlank()) { blank++; continue }
+            if (key.id in ids) {
+                exact++; if (key.id in persistentIds) persistent++
+                continue
+            }
+            val matches = keys[key.title to key.artist].orEmpty().filter { RecordingIdentity.same(it, key) }
+            if (matches.isNotEmpty()) {
+                recording++; if (matches.any { it.id in persistentIds }) persistent++
+                continue
+            }
+            // isAvailable is a mapper placeholder (SongItem.toTrack sets false), not
+            // provider playability. Actual playback errors are handled by the player.
+            if (out.size >= limit) { overLimit++; continue }
             out.add(track)
             add(track)
         }
-        return out
+        return Filtering(out, exact, recording, persistent, blank, overLimit)
     }
 }

@@ -1798,11 +1798,12 @@ class JvmMediaPlayerHandlerImpl(
     private suspend fun ensureRadioHistory() {
         if (radioHistoryLoaded) return
         val recent = withContext(Dispatchers.IO) { radioRecentStore.recent() }
-        recent.forEach(radioGuard::remember)
+        recent.forEach { radioGuard.remember(it, persistent = true) }
         // Seed from the existing database as well, without altering its schema or tracking setting.
         val events = analyticsRepository.getPlaybackEventsByOffset(0, 200).lastOrNull().orEmpty()
         val songs = songRepository.getSongsByListVideoId(events.map { it.videoId }.distinct()).lastOrNull().orEmpty()
-        songs.forEach { radioGuard.remember(it.toTrack()) }
+        songs.forEach { radioGuard.remember(it.toTrack(), persistent = true) }
+        RadioDiagnostics.record("history.loaded", "recent=${recent.size} database=${songs.size}")
         radioHistoryLoaded = true
     }
 
@@ -1813,43 +1814,34 @@ class JvmMediaPlayerHandlerImpl(
         val songs = songRepository.getSongsByListVideoId(events.map { it.videoId }.distinct()).lastOrNull().orEmpty().associateBy { it.videoId }
         val taste = ListeningTasteBuilder.build(events, songs)
         val mood = _radioMood.value
-        val result = withTimeoutOrNull(35_000) {
-            RadioReplenisher(radioGuard).replenish(seed, excluded) { relatedSeed ->
-                val response = withTimeoutOrNull(10_000) {
-                    if (mood == "Similar") songRepository.getRelatedData(relatedSeed.videoId).lastOrNull()
-                    else {
-                        // Provider song search expresses the requested mood, anchored to a related
-                        // artist. No invented tempo/energy labels based on unavailable audio data.
-                        val artist = relatedSeed.artists?.firstOrNull()?.name.orEmpty()
-                        val query = (artist + " " + mood.lowercase() + " music").trim()
-                        val found = getKoin().get<com.maxrave.domain.repository.SearchRepository>()
-                            .getSearchDataSong(query).lastOrNull()
-                        if (found is Resource.Success) Resource.Success(found.data.orEmpty().map { it.toTrack() } to null)
-                        else Resource.Error<Pair<List<Track>, String?>>(found?.message ?: "Mood search unavailable")
-                    }
-                }
-                val tracks = response?.data?.first.orEmpty().filter { allowExplicit || !it.isExplicit }
-                val candidates = tracks.mapIndexed { index, track ->
-                    PersonalRadioRanker.Candidate(track, (1.0 - index.toDouble() / tracks.size.coerceAtLeast(1)).coerceAtLeast(0.35), index)
-                }
-                PersonalRadioRanker().rank(seed, candidates, taste, limit = 40).map { it.track }
+        if (RadioDiagnostics.enabled) {
+            getKoin().get<com.maxrave.kotlinytmusicscraper.YouTube>().radioResponseObserver = {
+                RadioDiagnostics.record("provider.raw", it)
             }
         }
-        val tracks = result?.tracks.orEmpty()
+        val result = RadioDiscovery(songRepository,
+            getKoin().get<com.maxrave.domain.repository.SearchRepository>(), radioGuard)
+            .discover(seed, excluded, mood, taste, allowExplicit)
+        val tracks = result.tracks
         _radioStatus.value = when {
-            tracks.isEmpty() -> "No unique recommendations available. Your queue is preserved; try Refresh Radio later."
-            result?.exhausted == true -> "Added "+tracks.size+" unique songs; the provider has no more fresh matches right now."
+            tracks.isEmpty() && result.errors > 0 -> "Radio provider unavailable or timed out. Your queue is preserved; try Refresh Radio later."
+            tracks.isEmpty() -> "No fresh matches within the discovery budget. Your queue is preserved; try Refresh Radio later."
+            result.exhausted -> "Added "+tracks.size+" unique songs within the discovery budget."
             else -> "Added "+tracks.size+" unique songs"
         }
         return tracks
     }
 
     override fun getRelated(videoId: String) {
+        RadioDiagnostics.record("queue.getRelated", "seed=$videoId state=${queueData.value.queueState} size=${queueData.value.data.listTracks.size} current=${player.currentMediaItem?.mediaId} retryAfter=$radioRetryAfter attempts=$automaticRadioRetries")
         // Search/share starts a single playable seed without calling load(). Its initial
         // related fetch must establish readiness before the replenishment guard applies.
         _queueData.update { it.initializeRadioSeed(videoId, player.currentMediaItem?.mediaId) }
         if (queueData.value.queueState != QueueData.StateSource.STATE_INITIALIZED ||
-            System.currentTimeMillis() < radioRetryAfter || !radioMutex.tryLock()) return
+            System.currentTimeMillis() < radioRetryAfter || !radioMutex.tryLock()) {
+            RadioDiagnostics.record("queue.rejected", "state=${queueData.value.queueState} retryAfter=$radioRetryAfter locked=${radioMutex.isLocked}")
+            return
+        }
         coroutineScope.launch {
             val snapshot = queueData.value
             val session = radioSession
@@ -1861,7 +1853,9 @@ class JvmMediaPlayerHandlerImpl(
                 if (ranked.isNotEmpty()) {
                     // Manual additions bypass this method. Automatic recommendations alone are filtered.
                     loadMoreCatalog(ArrayList(ranked))
-                    _queueData.update { it.copy(data = it.data.copy(continuation = null)) }
+                    _queueData.update { it.copy(data = it.data.copy(continuation = null,
+                        playlistId = "RDAMVM${seed.videoId}", playlistType = PlaylistType.RADIO,
+                        firstPlayedTrack = it.data.firstPlayedTrack ?: seed)) }
                 }
                 radioRetryAfter = System.currentTimeMillis() + if (ranked.size < 3) 30_000 else 0
                 if (ranked.size >= 3) automaticRadioRetries = 0
@@ -1920,7 +1914,11 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override suspend fun refreshRadio(): Boolean = withContext(coroutineScope.coroutineContext.minusKey(Job)) {
-        if (!radioMutex.tryLock()) return@withContext false
+        RadioDiagnostics.record("queue.refresh", "mood=${_radioMood.value} state=${queueData.value.queueState} current=${player.currentMediaItemIndex} size=${queueData.value.data.listTracks.size} shuffle=${player.shuffleModeEnabled}")
+        if (!radioMutex.tryLock()) {
+            RadioDiagnostics.record("queue.refreshRejected", "recommendation operation already active")
+            return@withContext false
+        }
         try {
             val snapshot = queueData.value
             val session = radioSession
@@ -1962,6 +1960,7 @@ class JvmMediaPlayerHandlerImpl(
         _queueData.update {
             it.copy(
                 data = queueData,
+                queueState = QueueData.StateSource.STATE_CREATED,
             )
         }
         // Snapshot which tracks came from the album, for the crossfade rule. Taken at load time
@@ -2928,7 +2927,19 @@ class JvmMediaPlayerHandlerImpl(
         mediaItem?.let { item ->
             val track = queueData.value.data.listTracks.firstOrNull { it.videoId == item.mediaId }
             if (track != null) {
-                coroutineScope.launch { radioGuard.remember(track) }
+                coroutineScope.launch {
+                    radioGuard.remember(track)
+                    val before = _queueData.value
+                    val ready = before.initializeRadioSeed(item.mediaId, player.currentMediaItem?.mediaId)
+                    if (ready !== before) {
+                        _queueData.value = ready.copy(data = ready.data.copy(
+                            playlistId = "RDAMVM${item.mediaId}", playlistType = PlaylistType.RADIO,
+                            firstPlayedTrack = track,
+                        ))
+                        RadioDiagnostics.record("queue.seedConfirmed", "seed=${item.mediaId} created -> initialized")
+                        getRelated(item.mediaId)
+                    }
+                }
                 backgroundScope.launch {
                     runCatching { radioRecentStore.record(track) }
                         .onFailure { Logger.e(TAG, "Radio history write: ${it.message}") }

@@ -51,8 +51,8 @@ class RadioDuplicateGuardTest {
         val guard = RadioDuplicateGuard().apply { remember(track("a", "दिल से (Official Audio)", "ए आर रहमान")) }
         assertTrue(guard.filter(listOf(track("b", "दिल से [Lyrics]", "ए आर रहमान")), emptyList(), 15).isEmpty())
     }
-    @Test fun unavailableAndBlankIdsAreExcluded() {
-        assertTrue(RadioDuplicateGuard().filter(listOf(track(""), track("a").copy(isAvailable=false)), emptyList(), 15).isEmpty())
+    @Test fun blankIdsAreExcludedButMapperAvailabilityIsNotPlayability() {
+        assertEquals(listOf("a"), RadioDuplicateGuard().filter(listOf(track(""), track("a").copy(isAvailable=false)), emptyList(), 15).map { it.videoId })
     }
     @Test fun limitsAreHonoured() {
         assertEquals(2, RadioDuplicateGuard().filter((1..20).map { track("$it", "Song $it") }, emptyList(), 2).size)

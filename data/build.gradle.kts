@@ -109,6 +109,9 @@ kotlin {
                 implementation(libs.kotlin.test)
             }
         }
+        jvmTest.dependencies {
+            implementation(libs.ktor.client.core)
+        }
 
         androidMain {
             dependencies {
@@ -144,6 +147,14 @@ kotlin {
             }
         }
     }
+}
+
+tasks.withType<Test>().configureEach {
+    systemProperty("mpv.bundled.path", rootProject.file("mpv-natives/windows-x64").absolutePath)
+    systemProperty("java.awt.headless", "true")
+    val online = providers.gradleProperty("radioOnline").orNull == "true"
+    systemProperty("rishify.radioOnline", online.toString())
+    if (!online) exclude("**/RadioOnlineAcceptanceTest*")
 }
 
 dependencies {

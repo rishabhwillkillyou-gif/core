@@ -539,6 +539,7 @@ internal class SongRepositoryImpl(
                                 .dropVideosWhenRadioAudioOnly(isRadio = true),
                         )
                         val nextContinuation = next.continuation
+                        youTube.radioResponseObserver?.invoke("repository.filters seed=$videoId raw=${next.items.size} afterSeed=${next.items.count { it.id != videoId }} afterDistinct=${next.items.filter { it.id != videoId }.toSet().size} afterAudioPolicy=${data.size} continuation=$nextContinuation")
                         emit(Resource.Success<Pair<List<Track>, String?>>(Pair(data.toListTrack().toList(), nextContinuation)))
                     }.onFailure { exception ->
                         exception.printStackTrace()
