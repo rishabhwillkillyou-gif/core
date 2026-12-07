@@ -151,6 +151,7 @@ class JvmMediaPlayerHandlerImpl(
     private var radioHistoryLoaded = false
     private var radioRetryJob: Job? = null
     private var automaticRadioRetries = 0
+    private var pendingRadioSeed: String? = null
 
     private val backgroundScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -1836,7 +1837,12 @@ class JvmMediaPlayerHandlerImpl(
         RadioDiagnostics.record("queue.getRelated", "seed=$videoId state=${queueData.value.queueState} size=${queueData.value.data.listTracks.size} current=${player.currentMediaItem?.mediaId} retryAfter=$radioRetryAfter attempts=$automaticRadioRetries")
         // Search/share starts a single playable seed without calling load(). Its initial
         // related fetch must establish readiness before the replenishment guard applies.
+        val beforeSeed = _queueData.value
+        if (beforeSeed.queueState == QueueData.StateSource.STATE_CREATED &&
+            beforeSeed.data.listTracks.singleOrNull()?.videoId == videoId) pendingRadioSeed = videoId
         _queueData.update { it.initializeRadioSeed(videoId, player.currentMediaItem?.mediaId) }
+        if (_queueData.value.queueState == QueueData.StateSource.STATE_INITIALIZED &&
+            player.currentMediaItem?.mediaId == videoId) pendingRadioSeed = null
         if (queueData.value.queueState != QueueData.StateSource.STATE_INITIALIZED ||
             System.currentTimeMillis() < radioRetryAfter || !radioMutex.tryLock()) {
             RadioDiagnostics.record("queue.rejected", "state=${queueData.value.queueState} retryAfter=$radioRetryAfter locked=${radioMutex.isLocked}")
@@ -1952,6 +1958,7 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun setQueueData(queueData: QueueData.Data) {
+        pendingRadioSeed = null
         radioSession++
         radioRetryJob?.cancel()
         automaticRadioRetries = 0
@@ -2930,8 +2937,12 @@ class JvmMediaPlayerHandlerImpl(
                 coroutineScope.launch {
                     radioGuard.remember(track)
                     val before = _queueData.value
-                    val ready = before.initializeRadioSeed(item.mediaId, player.currentMediaItem?.mediaId)
+                    // Only complete a requested Radio seed, never turn a one-item album or
+                    // podcast into Radio just because its native item became ready.
+                    val ready = if (pendingRadioSeed == item.mediaId)
+                        before.initializeRadioSeed(item.mediaId, player.currentMediaItem?.mediaId) else before
                     if (ready !== before) {
+                        pendingRadioSeed = null
                         _queueData.value = ready.copy(data = ready.data.copy(
                             playlistId = "RDAMVM${item.mediaId}", playlistType = PlaylistType.RADIO,
                             firstPlayedTrack = track,

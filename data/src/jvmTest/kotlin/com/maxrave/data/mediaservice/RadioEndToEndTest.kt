@@ -3,6 +3,8 @@ package com.maxrave.data.mediaservice
 import com.maxrave.common.Config.SONG_CLICK
 import com.maxrave.domain.data.entities.NewFormatEntity
 import com.maxrave.domain.mediaservice.handler.QueueData
+import com.maxrave.domain.mediaservice.handler.PlaylistType
+import com.maxrave.domain.extension.toGenericMediaItem
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.recommendation.RecordingIdentity
 import com.maxrave.domain.utils.toTrack
@@ -72,13 +74,26 @@ class RadioEndToEndTest {
             val mapped = session.songs.getRelatedData("seed").last().data!!.first
             assertTrue(mapped.isNotEmpty()); assertTrue(mapped.all { !it.isAvailable })
             val seed=SongItem("seed","KHUDAYA VE",listOf(Artist("Salim Merchant","artist")),duration=200,thumbnail="https://example.invalid/seed.jpg").toTrack()
+            session.settings.setEndlessQueue(false)
+            val beforeAlbum = requests.get()
+            val albumSeed = seed.copy(videoId="album-seed")
+            session.action {
+                session.handler.setQueueData(QueueData.Data(listTracks=listOf(albumSeed),playlistType=PlaylistType.ALBUM))
+                session.handler.addMediaItem(albumSeed.toGenericMediaItem(), true)
+            }
+            withTimeout(15_000) { while((session.nativePlayer()?.time ?: 0)<500)delay(50) }
+            session.idle()
+            assertEquals(1,session.handler.queueData.value.data.listTracks.size)
+            assertEquals(beforeAlbum,requests.get(),"An unrequested single-item album started Radio")
+            session.settings.setEndlessQueue(true)
+            val albumNative = session.nativePlayer()
             session.action {
                 session.handler.setQueueData(QueueData.Data(listTracks=listOf(seed),firstPlayedTrack=seed))
                 session.handler.loadMediaItem(seed,SONG_CLICK)
             }
             withTimeout(20_000) { session.handler.queueData.first { it.data.listTracks.size>1 } }
             session.idle()
-            withTimeout(15_000) { while(session.handler.player.currentPosition<500)delay(50) }
+            withTimeout(15_000) { while(session.nativePlayer() === albumNative || (session.nativePlayer()?.time ?: 0)<500)delay(50) }
             val before=session.handler.player.currentPosition
             val old=session.handler.queueData.value.data.listTracks.map { it.videoId }.toSet()
             assertTrue(session.handler.refreshRadio())
