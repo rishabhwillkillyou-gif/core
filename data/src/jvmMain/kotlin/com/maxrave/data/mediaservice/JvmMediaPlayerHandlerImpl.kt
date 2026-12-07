@@ -1845,6 +1845,9 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override fun getRelated(videoId: String) {
+        // Search/share starts a single playable seed without calling load(). Its initial
+        // related fetch must establish readiness before the replenishment guard applies.
+        _queueData.update { it.initializeRadioSeed(videoId, player.currentMediaItem?.mediaId) }
         if (queueData.value.queueState != QueueData.StateSource.STATE_INITIALIZED ||
             System.currentTimeMillis() < radioRetryAfter || !radioMutex.tryLock()) return
         coroutineScope.launch {
